@@ -1542,6 +1542,199 @@
   const thMonths = ['มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'];
   const thMonthsAbbr = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
 
+  // ===== Company / Rules layer (CompanyManager + ScheduleManager + AllowanceManager + BonusManager + MigrationManager) =====
+  const Co = {
+    list: [], activeId: null,
+    esc: s => String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'),
+    num: v => { const n = parseFloat(v); return isFinite(n) ? n : 0; },
+    uid: () => 'co_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+    // ---- Migration: ข้อมูลเดิม (travel/housing/otMeal/offDay/bonus) -> rules
+    migrate(s) {
+      if (s.rules) return s.rules;
+      const al = [];
+      if (s.travel > 0) al.push({ id: 'a_travel', name: 'ค่าเดินทาง', type: 'daily', cond: 'workSick', amount: s.travel, minOt: 0 });
+      if (s.housing > 0) al.push({ id: 'a_housing', name: 'ค่าเช่าบ้าน', type: 'daily', cond: 'workSick', amount: s.housing, minOt: 0 });
+      if (s.otMeal > 0) al.push({ id: 'a_otmeal', name: 'ค่าอาหาร OT', type: 'daily', cond: 'ot', amount: s.otMeal, minOt: 2 });
+      return { offDays: [Number.isInteger(s.offDay) ? s.offDay : 0], altSat: false, altSatAnchor: '2024-01-06',
+               allowances: al, bonus: { mode: 'fixed', steps: [], countLate: false } };
+    },
+    ensure() { settings.rules = Co.migrate(settings); },
+    load(data) {
+      Co.list = Array.isArray(data.companies) ? data.companies : [];
+      Co.activeId = data.activeCompanyId || null;
+      Co.ensure();
+      if (!Co.list.length || !Co.list.find(c => c.id === Co.activeId)) {
+        if (!Co.list.length) Co.list = [{ id: Co.uid(), name: settings.name ? settings.name : 'บริษัทของฉัน' }];
+        Co.activeId = Co.list[0].id;
+      }
+    },
+    pack() {
+      Co.list.forEach(c => { if (c.id === Co.activeId) { c.settings = settings; c.entries = entries; } });
+      return { companies: Co.list, activeCompanyId: Co.activeId };
+    },
+    async persist() {
+      if (!currentUserUID) return;
+      try { await setDoc(doc(db, 'users', currentUserUID), { settings, entries, ...Co.pack(), updatedAt: new Date().toISOString() }, { merge: true }); }
+      catch (e) { alert('บันทึกข้อมูลไม่สำเร็จ: ' + e.message); }
+    },
+    async switchTo(id) {
+      if (id === Co.activeId) return;
+      Co.pack();
+      const t = Co.list.find(c => c.id === id); if (!t) return;
+      Co.activeId = id;
+      settings = Object.assign({}, Co.blank(), t.settings || {}); Co.ensure();
+      entries = Array.isArray(t.entries) ? t.entries : [];
+      await Co.persist(); fillSettingsForm(); updateSettingsUI(); render();
+    },
+    blank() { return { name: '', position: '', salary: 0, hours: 8, ot: 1.5, bonus: 0, sso: 750, quotaSick: 30, quotaBusiness: 3, quotaAnnual: 6,
+                       travel: 0, housing: 0, otMeal: 0, offDay: 0, offDayOt: 3, payCutoffDay: 21 }; },
+    async add() {
+      const name = (prompt('ชื่อบริษัทใหม่') || '').trim(); if (!name) return;
+      Co.pack();
+      const s = Co.blank(); s.rules = Co.migrate(s);
+      const c = { id: Co.uid(), name, settings: s, entries: [] };
+      Co.list.push(c); Co.activeId = null; await Co.switchTo(c.id);
+    },
+    async rename() {
+      const c = Co.list.find(x => x.id === Co.activeId); const n = (prompt('ชื่อบริษัท', c.name) || '').trim();
+      if (!n) return; c.name = n; await Co.persist(); Co.mount();
+    },
+    async del() {
+      if (Co.list.length < 2) return alert('ต้องมีอย่างน้อย 1 บริษัท');
+      const c = Co.list.find(x => x.id === Co.activeId);
+      if (!confirm(`ลบบริษัท "${c.name}" และข้อมูลลงเวลาของบริษัทนี้ทั้งหมด? (ข้อมูลภาษีส่วนบุคคลไม่ถูกลบ)`)) return;
+      Co.list = Co.list.filter(x => x.id !== c.id); const next = Co.list[0]; Co.activeId = null;
+      await Co.switchTo(next.id);
+    },
+    // ---- ScheduleManager
+    isOff(d) {
+      const r = settings.rules || {}; const dow = d.getDay();
+      if ((r.offDays || [settings.offDay]).includes(dow)) return true;
+      if (r.altSat && dow === 6) {
+        const a = new Date((r.altSatAnchor || '2024-01-06') + 'T00:00:00');
+        const w = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - a) / 604800000);
+        return w % 2 === 0;
+      }
+      return false;
+    },
+    // ---- AllowanceManager (อ่านจาก rules.allowances ไม่ hard-code ชื่อ)
+    calc(ctx) {
+      let base = 0, ot = 0; const items = [];
+      ((settings.rules || {}).allowances || []).forEach(a => {
+        const amt = Co.num(a.amount); if (!a.name || amt <= 0) return;
+        let qty = 1;
+        if (a.type === 'daily') qty = a.cond === 'ot' ? ctx.otDays(Co.num(a.minOt)) : a.cond === 'none' ? ctx.periodDays : a.cond === 'workSick' ? ctx.work + ctx.paidSick : ctx.work;
+        else if (a.type === 'perHour') qty = ctx.otHours;
+        const v = amt * qty; if (!(v > 0)) return;
+        items.push({ name: a.name, qty, type: a.type, value: v });
+        if (a.cond === 'ot') ot += v; else base += v;
+      });
+      return { base, ot, items };
+    },
+    dailySum(otOnly) {
+      return ((settings.rules || {}).allowances || []).filter(a => a.type === 'daily' && (a.cond === 'ot') === otOnly).reduce((s, a) => s + Co.num(a.amount), 0);
+    },
+    // ---- BonusManager (fixed / step)
+    bonus(disq, lateCnt, hasData) {
+      const b = (settings.rules || {}).bonus || { mode: 'fixed' };
+      if (!hasData) return 0;
+      if (b.mode === 'step') {
+        const n = disq + (b.countLate ? lateCnt : 0);
+        const ok = (b.steps || []).filter(x => x.n >= n).sort((x, y) => x.n - y.n)[0];
+        return ok ? Co.num(ok.amount) : 0;
+      }
+      return (disq === 0 && !(b.countLate && lateCnt > 0)) ? settings.bonus : 0;
+    },
+    // ---- UI
+    rowHtml(a) {
+      const o = (v, t, cur) => `<option value="${v}"${cur === v ? ' selected' : ''}>${t}</option>`;
+      return `<div class="co_al" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:6px;margin-bottom:8px;padding:8px;border:1px dashed var(--line);border-radius:8px">
+        <input class="al_name" placeholder="ชื่อสวัสดิการ" value="${Co.esc(a.name)}">
+        <input class="al_amt" type="number" min="0" step="any" placeholder="จำนวนเงิน" value="${Co.esc(a.amount)}">
+        <select class="al_type">${o('daily','รายวัน',a.type)}${o('monthly','รายเดือน',a.type)}${o('perHour','ต่อชม. OT',a.type)}</select>
+        <select class="al_cond">${o('work','เฉพาะวันทำงาน',a.cond)}${o('workSick','วันทำงาน+ลาป่วยในสิทธิ์',a.cond)}${o('ot','เมื่อทำ OT',a.cond)}${o('none','ทุกวันในงวด',a.cond)}</select>
+        <input class="al_min" type="number" min="0" step="any" placeholder="OT ≥ ชม." value="${Co.esc(a.minOt || '')}">
+        <button type="button" class="btn-ghost" onclick="this.closest('.co_al').remove()">ลบ</button></div>`;
+    },
+    stepRow(st) {
+      return `<div class="co_step" style="display:grid;grid-template-columns:60px repeat(auto-fit,minmax(100px,1fr)) auto;gap:6px;align-items:center;margin-bottom:8px;padding:8px;border:1px dashed var(--line);border-radius:8px">
+        <b class="st_no mono"></b>
+        <input class="st_name" placeholder="ชื่อ (ไม่บังคับ)" value="${Co.esc(st.name || '')}">
+        <input class="st_n" type="number" min="0" step="1" placeholder="พลาดไม่เกิน (ครั้ง)" value="${Co.esc(st.n == null ? '' : st.n)}">
+        <input class="st_amt" type="number" min="0" step="any" placeholder="เบี้ยขยัน (บาท)" value="${Co.esc(st.amount == null ? '' : st.amount)}">
+        <button type="button" class="btn-ghost" onclick="this.closest('.co_step').remove();Co.renumber()">ลบ</button></div>`;
+    },
+    renumber() { document.querySelectorAll('#co_steps .st_no').forEach((e, i) => { e.textContent = 'Step ' + (i + 1); }); },
+    addStep() { document.getElementById('co_steps').insertAdjacentHTML('beforeend', Co.stepRow({})); Co.renumber(); },
+    toggleBonus() {
+      const step = document.getElementById('co_bmode').value === 'step';
+      document.getElementById('co_stepbox').style.display = step ? '' : 'none';
+      if (step && !document.querySelector('#co_steps .co_step')) { Co.addStep(); Co.addStep(); Co.addStep(); }
+      Co.renumber();
+    },
+    addRow() { document.getElementById('co_als').insertAdjacentHTML('beforeend', Co.rowHtml({ name: '', amount: '', type: 'daily', cond: 'work' })); },
+    mount() {
+      const sc = document.getElementById('settingsCard'); if (!sc || !settings.rules) return;
+      let bar = document.getElementById('co_bar');
+      if (!bar) { bar = document.createElement('section'); bar.id = 'co_bar'; bar.className = 'card'; sc.parentNode.insertBefore(bar, sc); }
+      bar.innerHTML = `<h2>🏢 บริษัทที่ใช้งาน</h2><div style="display:flex;gap:8px;flex-wrap:wrap"><select id="co_sel" onchange="Co.switchTo(this.value)" style="flex:1;min-width:180px">${Co.list.map(c => `<option value="${c.id}"${c.id === Co.activeId ? ' selected' : ''}>${Co.esc(c.name)}</option>`).join('')}</select><button type="button" class="btn-ghost" onclick="Co.add()">+ เพิ่ม</button><button type="button" class="btn-ghost" onclick="Co.rename()">แก้ชื่อ</button><button type="button" class="btn-ghost" onclick="Co.del()">ลบ</button></div>`;
+      ['s_travel', 's_housing', 's_otMeal', 's_offDay'].forEach(id => { const e = document.getElementById(id); if (e) e.parentElement.style.display = 'none'; });
+      ['sum_allowance', 'sum_otMeal'].forEach(id => { const e = document.getElementById(id); if (e) e.parentElement.style.display = 'none'; });
+      let box = document.getElementById('co_rules');
+      if (!box) {
+        box = document.createElement('div'); box.id = 'co_rules'; box.style.gridColumn = '1/-1';
+        const div = [...document.querySelectorAll('#settingsBody .section-divider')].find(d => d.textContent.includes('รอบตัดยอด'));
+        div.insertAdjacentElement('beforebegin', box);
+      }
+      const r = settings.rules, days = ['อา', 'จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส'], b = r.bonus || {};
+      box.innerHTML = `<div class="section-divider">🗓️ วันหยุดประจำสัปดาห์ (เลือกได้หลายวัน)</div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin:8px 0">${days.map((d, i) => `<label style="display:inline-flex;gap:4px;align-items:center;margin:0"><input type="checkbox" class="co_off" value="${i}" style="width:auto"${(r.offDays || []).includes(i) ? ' checked' : ''}>${d}</label>`).join('')}</div>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="co_altsat" style="width:auto"${r.altSat ? ' checked' : ''}>เสาร์เว้นเสาร์ (หยุดเสาร์สลับสัปดาห์)</label>
+        <label>วันเสาร์ที่ "หยุด" (อ้างอิงสลับสัปดาห์)</label><input id="co_anchor" type="date" value="${Co.esc(r.altSatAnchor || '2024-01-06')}">
+        <div class="section-divider">🎁 สวัสดิการ (เพิ่มได้ไม่จำกัด)</div><div id="co_als" style="margin-top:8px">${(r.allowances || []).map(Co.rowHtml).join('')}</div>
+        <button type="button" class="btn-ghost" onclick="Co.addRow()">+ เพิ่มสวัสดิการ</button>
+        <div class="section-divider">🏅 เบี้ยขยัน</div>
+        <select id="co_bmode" onchange="Co.toggleBonus()"><option value="fixed"${b.mode !== 'step' ? ' selected' : ''}>Fixed (ใช้ช่อง "โบนัสไม่ขาดงาน" เดิม)</option><option value="step"${b.mode === 'step' ? ' selected' : ''}>Step ตามจำนวนครั้งที่พลาด</option></select>
+        <div id="co_stepbox" style="margin-top:8px">
+          <p class="hint" style="margin:0 0 8px">ใส่ "พลาดได้ไม่เกินกี่ครั้ง" แล้วได้เบี้ยขยันกี่บาท เช่น Step 1: 0 ครั้ง = 900 · Step 2: 1 ครั้ง = 700 · Step 3: 2 ครั้ง = 500 (พลาดเกิน Step สุดท้าย = 0 บาท)</p>
+          <div id="co_steps">${(b.steps || []).map(Co.stepRow).join('')}</div>
+          <button type="button" class="btn-ghost" onclick="Co.addStep()">+ เพิ่ม Step</button>
+        </div>
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="co_blate" style="width:auto"${b.countLate ? ' checked' : ''}>นับมาสายเป็นการพลาดเบี้ยขยันด้วย</label>
+        <p class="hint">นับ "ครั้ง" จาก ขาดงาน + ลาไม่รับเงิน + ลาป่วย + ลากิจ (+ มาสายถ้าติ๊ก)</p>`;
+      Co.toggleBonus();
+    },
+    // อ่านค่าจาก UI + Validation (คืน null ถ้าไม่ผ่าน)
+    readUI() {
+      if (!document.getElementById('co_als')) return settings.rules;
+      const als = [];
+      for (const row of document.querySelectorAll('.co_al')) {
+        const name = row.querySelector('.al_name').value.trim(), amt = row.querySelector('.al_amt').value;
+        if (!name && amt === '') continue;
+        if (!name || amt === '' || !(parseFloat(amt) >= 0)) { alert('สวัสดิการต้องมีชื่อและจำนวนเงิน (ไม่ติดลบ)'); return null; }
+        als.push({ id: Co.uid(), name, amount: parseFloat(amt), type: row.querySelector('.al_type').value, cond: row.querySelector('.al_cond').value, minOt: Math.max(0, Co.num(row.querySelector('.al_min').value)) });
+      }
+      const steps = [], seen = new Set();
+      for (const row of document.querySelectorAll('#co_steps .co_step')) {
+        const nv = row.querySelector('.st_n').value, av = row.querySelector('.st_amt').value, nm = row.querySelector('.st_name').value.trim();
+        if (nv === '' && av === '') continue;
+        const n = parseFloat(nv), a = parseFloat(av);
+        if (!isFinite(n) || !isFinite(a) || n < 0 || a < 0 || seen.has(n)) { alert('Step เบี้ยขยันไม่ถูกต้อง: ต้องกรอกจำนวนครั้งและเงินเป็นตัวเลข ไม่ติดลบ และห้ามมีจำนวนครั้งซ้ำกัน'); return null; }
+        seen.add(n); steps.push({ n, amount: a, name: nm });
+      }
+      const offs = [...document.querySelectorAll('.co_off:checked')].map(e => parseInt(e.value, 10));
+      return { offDays: offs, altSat: document.getElementById('co_altsat').checked, altSatAnchor: document.getElementById('co_anchor').value || '2024-01-06',
+               allowances: als, bonus: { mode: document.getElementById('co_bmode').value, steps, countLate: document.getElementById('co_blate').checked } };
+    },
+    renderSummary(items) {
+      let box = document.getElementById('sum_dyn');
+      if (!box) { box = document.createElement('div'); box.id = 'sum_dyn'; box.style.gridColumn = '1/-1'; box.style.display = 'contents';
+        const ref = document.getElementById('sum_ot').parentElement; ref.insertAdjacentElement('afterend', box); }
+      box.innerHTML = items.map(i => `<div class="stat"><div class="k">${Co.esc(i.name)}${i.type === 'monthly' ? '' : ` (${Math.round(i.qty * 10) / 10}${i.type === 'perHour' ? 'ชม.' : 'ว.'})`}</div><div class="v money-mask">${fmtBaht(i.value)}</div></div>`).join('');
+    }
+  };
+  window.Co = Co;
+
   function pad2(n) { return String(n).padStart(2, '0'); }
   function dateToStr(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
   function getPayCutoffDay() {
@@ -1656,6 +1849,7 @@
         if (data.salaryGoal !== undefined) salaryGoal = data.salaryGoal;
         if (data.salaryGoalOtType) salaryGoalOtType = data.salaryGoalOtType;
         userPinHash = data.pinHash || null;
+        Co.load(data);
 
         if (!data.lineLinkCode) {
           const generatedCode = Math.floor(100000 + Math.random() * 900000).toString();
@@ -2188,6 +2382,7 @@
 
   async function saveSettings() {
     if (!currentUserUID) return;
+    const prevSettings = settings;
     settings = {
       name: document.getElementById('s_name').value.trim(),
       position: document.getElementById('s_position').value.trim(),
@@ -2206,10 +2401,15 @@
       offDayOt: getNumInput('s_offDayOt', 3),
       payCutoffDay: Math.min(28, Math.max(1, getNumInput('s_payCutoffDay', 21))),
     };
+    const newRules = Co.readUI();
+    if (!newRules) { settings = prevSettings; return; }
+    settings.rules = newRules;
+    settings.offDay = newRules.offDays.length ? newRules.offDays[0] : 0;
+    if (settings.salary < 0 || settings.ot <= 0 || settings.offDayOt <= 0) { alert('เงินเดือนห้ามติดลบ และอัตรา OT ต้องมากกว่า 0'); settings = prevSettings; return; }
 
     try {
       const userRef = doc(db, "users", currentUserUID);
-      await setDoc(userRef, { settings, updatedAt: new Date().toISOString() }, { merge: true });
+      await setDoc(userRef, { settings, ...Co.pack(), updatedAt: new Date().toISOString() }, { merge: true });
       document.getElementById('hdr_userName').textContent = settings.name || currentUserEmail.split('@')[0];
       const msg = document.getElementById('saveMsg');
       msg.style.opacity = '1';
@@ -2355,7 +2555,7 @@
     if (!currentUserUID) return;
     try {
       const userRef = doc(db, "users", currentUserUID);
-      await setDoc(userRef, { entries, updatedAt: new Date().toISOString() }, { merge: true });
+      await setDoc(userRef, { entries, ...Co.pack(), updatedAt: new Date().toISOString() }, { merge: true });
     } catch (e) {
       console.error("Save entries error:", e);
     }
@@ -2378,6 +2578,7 @@
     document.getElementById('s_offDay').value = settings.offDay;
     document.getElementById('s_offDayOt').value = settings.offDayOt;
     document.getElementById('s_payCutoffDay').value = settings.payCutoffDay !== undefined ? settings.payCutoffDay : 21;
+    Co.mount();
   }
 
   function updateSettingsUI() {
@@ -2454,7 +2655,7 @@
     const cursor = new Date(today);
     cursor.setDate(cursor.getDate() + 1);
     while (cursor <= periodEnd) {
-      if (cursor.getDay() !== settings.offDay) remainingWorkDays++;
+      if (!Co.isOff(cursor)) remainingWorkDays++;
       cursor.setDate(cursor.getDate() + 1);
     }
     document.getElementById('goal_remaining_days').textContent = remainingWorkDays + ' วัน';
@@ -2506,8 +2707,8 @@
       return;
     }
 
-    const otMealPerDay = settings.otMeal || 0;
-    const dailyAllowance = (settings.travel || 0) + (settings.housing || 0);
+    const otMealPerDay = Co.dailySum(true);
+    const dailyAllowance = Co.dailySum(false);
     const projectedAllowanceBenefit = remainingWorkDays * dailyAllowance;
 
     const remainingAfterAllowance = Math.max(0, remainingPay - projectedAllowanceBenefit);
@@ -2621,7 +2822,7 @@
   function openModal(dateStr) {
     const d = new Date(dateStr + 'T00:00:00');
     const dow = d.getDay();
-    const isOffDay = (dow === settings.offDay);
+    const isOffDay = Co.isOff(d);
     const existing = entries.find(e => e.date === dateStr);
 
     document.getElementById('modalDate').value = dateStr;
@@ -2781,8 +2982,7 @@
     let incomeHtml = `<tr><td>เงินเดือนฐานประจำเดือน</td><td class="right money-mask">${fmtBaht(p.basePay)}</td></tr>`;
     if (p.offDayBonus > 0) incomeHtml += `<tr><td>โบนัสวันหยุด (${p.offDayWorkedDays} วัน)</td><td class="right money-mask">${fmtBaht(p.offDayBonus)}</td></tr>`;
     if (p.otPay > 0) incomeHtml += `<tr><td>ค่าล่วงเวลา / OT (${p.totalOtHours} ชม.)</td><td class="right money-mask">${fmtBaht(p.otPay)}</td></tr>`;
-    if (p.allowancePay > 0) incomeHtml += `<tr><td>ค่าเดินทาง & ค่าเช่าบ้าน</td><td class="right money-mask">${fmtBaht(p.allowancePay)}</td></tr>`;
-    if (p.otMealPay > 0) incomeHtml += `<tr><td>ค่าอาหาร OT (โอที ≥2ชม./วัน)</td><td class="right money-mask">${fmtBaht(p.otMealPay)}</td></tr>`;
+    (p.dynItems || []).forEach(i => { incomeHtml += `<tr><td>${Co.esc(i.name)}</td><td class="right money-mask">${fmtBaht(i.value)}</td></tr>`; });
     if (p.bonusPay > 0) incomeHtml += `<tr><td>เบี้ยขยัน</td><td class="right money-mask">${fmtBaht(p.bonusPay)}</td></tr>`;
     document.getElementById('ps_income_rows').innerHTML = incomeHtml;
 
@@ -2860,7 +3060,7 @@
       const dStr = dateToStr(cur);
       const day = cur.getDate();
       const dow = cur.getDay();
-      const isOff = dow === settings.offDay;
+      const isOff = Co.isOff(cur);
       const isToday = (dStr === todayStr);
       const isOtherMonth = cutoff > 1 && cur.getMonth() !== m;
 
@@ -2919,7 +3119,9 @@
     const basePay = settings.salary;
     const offDayBonus = dailyRate * offDayWorkedDays;
     // จ่ายค่าเดินทาง/ค่าเช่าบ้านให้เฉพาะวันที่ทำงานและวันลาป่วยที่ยังอยู่ในสิทธิ์
-    const allowancePay = (settings.travel + settings.housing) * (actualWorkedDays + paidSickLeaveDays);
+    const dyn = Co.calc({ work: actualWorkedDays, paidSick: paidSickLeaveDays, otHours: totalOtHours, periodDays: totalDaysInPeriod,
+      otDays: min => monthEntries.filter(en => (en.ot || 0) > 0 && (en.ot || 0) >= min).length });
+    const allowancePay = dyn.base;
 
     const otPay = monthEntries.reduce((sum, en) => {
       if (!en.ot) return sum;
@@ -2927,9 +3129,10 @@
       return sum + en.ot * hourlyRate * rate;
     }, 0);
 
-    const otMealPay = settings.otMeal * otMealDays;
+    const otMealPay = dyn.ot;
     const hasDisqualification = absentDays > 0 || unpaidLeaveDays > 0 || sickLeaveDays > 0 || businessLeaveDays > 0;
-    const bonusPay = (!hasDisqualification && monthEntries.length > 0) ? settings.bonus : 0;
+    const disqCount = absentDays + unpaidLeaveDays + sickLeaveDays + businessLeaveDays;
+    const bonusPay = Co.bonus(disqCount, lateOccurrences, monthEntries.length > 0);
 
     // หักเงินเดือนรายวันเฉพาะวันลาป่วยที่ใช้สิทธิเกินโควตาประจำปี
     const sickDeduction = unpaidSickLeaveDays * dailyRate;
@@ -2961,8 +3164,10 @@
       ssoDeduction, 
       grossPay, 
       totalDeductions, 
-      netTotal 
+      netTotal, 
+      dynItems: dyn.items 
     };
+    Co.renderSummary(dyn.items);
 
     document.getElementById('sum_worked').textContent = actualWorkedDays + ' วัน';
     document.getElementById('sum_sickLeave').textContent = sickLeaveDays + ' วัน';
